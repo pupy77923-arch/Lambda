@@ -1,0 +1,103 @@
+import json
+import boto3
+
+from decimal import Decimal
+
+
+ssm = boto3.client("ssm")
+dynamodb = boto3.resource("dynamodb")
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Access-Control-Allow-Methods": "OPTIONS,POST,GET",
+    "Content-Type": "application/json"
+}
+
+
+# Konversi tipe Number dari DynamoDB
+def decimal_converter(value):
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+
+        return float(value)
+
+    raise TypeError("Tipe data tidak didukung")
+
+
+def lambda_handler(event, context):
+
+    # Menangani CORS Preflight
+    if event.get("httpMethod") == "OPTIONS":
+        return {
+            "statusCode": 200,
+            "headers": CORS_HEADERS,
+            "body": ""
+        }
+
+    try:
+
+        # 1. Membaca nama tabel dari SSM Parameter Store
+
+        result = ssm.get_parameter(
+            Name="/lksclp/database",
+            WithDecryption=False
+        )
+
+        table_name = result["Parameter"]["Value"]
+
+        # 2. Mengakses tabel DynamoDB
+
+        table = dynamodb.Table(table_name)
+
+        # 3. Mengambil seluruh catatan dan dokumen
+
+        scan_result = table.scan()
+
+        items = scan_result.get("Items", [])
+
+        # 4. Pagination DynamoDB
+
+        while scan_result.get("LastEvaluatedKey"):
+
+            scan_result = table.scan(
+                ExclusiveStartKey=scan_result[
+                    "LastEvaluatedKey"
+                ]
+            )
+
+            items.extend(
+                scan_result.get("Items", [])
+            )
+
+        # 5. Mengurutkan data terbaru
+
+        items.sort(
+            key=lambda item: item.get("timestamp", ""),
+            reverse=True
+        )
+
+        # 6. Mengembalikan data kepada website
+
+        return {
+            "statusCode": 200,
+            "headers": CORS_HEADERS,
+            "body": json.dumps(
+                items,
+                default=decimal_converter,
+                ensure_ascii=False
+            )
+        }
+
+    except Exception as e:
+
+        print("Lambda Get Error:", type(e).__name__)
+
+        return {
+            "statusCode": 500,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({
+                "error": "Gagal mengambil data dari DynamoDB"
+            })
+        }
