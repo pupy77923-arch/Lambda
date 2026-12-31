@@ -1,1 +1,308 @@
 
+import json
+import uuid
+import base64
+import binascii
+import re
+import urllib.request
+import urllib.error
+
+from datetime import datetime, timezone
+
+import boto3
+
+ssm = boto3.client("ssm")
+dynamodb = boto3.resource("dynamodb")
+sns = boto3.client("sns")
+s3 = boto3.client("s3")
+
+MAX_FILE_SIZE = 1024 * 1024
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Access-Control-Allow-Methods": "OPTIONS,POST,GET",
+    "Content-Type": "application/json"
+}
+
+
+def response(status_code, data):
+    return {
+        "statusCode": status_code,
+        "headers": CORS_HEADERS,
+        "body": json.dumps(data, ensure_ascii=False)
+    }
+
+
+def get_ssm_param(name, decrypt=False):
+    result = ssm.get_parameter(
+        Name=name,
+        WithDecryption=decrypt
+    )
+    return result["Parameter"]["Value"].strip()
+
+
+def call_genai_api(endpoint, api_key, content):
+    payload = {
+        "model": "openai/gpt-oss-20b",
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Ringkas atau jawab catatan dalam bahasa "
+                    "Indonesia secara singkat dan jelas."
+                )
+            },
+            {
+                "role": "user",
+                "content": content
+            }
+        ],
+        "temperature": 0.5,
+        "max_tokens": 256
+    }
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "Mozilla/5.0"
+        }
+    )
+
+    with urllib.request.urlopen(req, timeout=15) as result:
+        data = json.loads(result.read().decode("utf-8"))
+
+    summary = data["choices"][0]["message"]["content"].strip()
+
+    if not summary:
+        raise ValueError("Respons AI kosong")
+
+    return summary
+
+
+def lambda_handler(event, context):
+
+    if event.get("httpMethod") == "OPTIONS":
+        return response(200, {})
+
+    # 1. Membaca dan memvalidasi request JSON
+    try:
+        raw_body = event.get("body") or "{}"
+
+        if event.get("isBase64Encoded"):
+            raw_body = base64.b64decode(
+                raw_body, validate=True
+            ).decode("utf-8")
+
+        body = json.loads(raw_body)
+
+        if not isinstance(body, dict):
+            return response(400, {
+                "error": "Body harus berupa JSON object"
+            })
+
+    except (ValueError, TypeError, binascii.Error):
+        return response(400, {
+            "error": "Format JSON tidak valid"
+        })
+
+    content = body.get("content")
+
+    if not isinstance(content, str) or not content.strip():
+        return response(400, {
+            "error": "Content tidak boleh kosong"
+        })
+
+    content = content.strip()
+    item_type = body.get("type", "note")
+
+    if item_type not in ("note", "document"):
+        return response(400, {
+            "error": "Tipe data tidak valid"
+        })
+
+    note_id = str(uuid.uuid4())
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    item = {
+        "note_id": note_id,
+        "type": item_type,
+        "content": content,
+        "timestamp": timestamp
+    }
+
+    file_data = None
+    safe_name = None
+
+    # 2. Validasi dokumen apabila terdapat upload
+    if item_type == "document":
+        file_name = body.get("file_name")
+        file_base64 = body.get("file_base64")
+        file_size = body.get("file_size")
+        mime_type = body.get("mime_type")
+
+        if (
+            not isinstance(file_name, str)
+            or not isinstance(file_base64, str)
+            or type(file_size) is not int
+            or file_size < 1
+        ):
+            return response(400, {
+                "error": "Metadata dokumen tidak valid"
+            })
+
+        if file_size > MAX_FILE_SIZE:
+            return response(413, {
+                "error": "Ukuran file melebihi 1 MiB"
+            })
+
+        if (
+            not file_name.lower().endswith(".txt")
+            or mime_type != "text/plain"
+        ):
+            return response(400, {
+                "error": "Hanya file TXT yang diperbolehkan"
+            })
+
+        try:
+            file_data = base64.b64decode(
+                file_base64,
+                validate=True
+            )
+        except (ValueError, binascii.Error):
+            return response(400, {
+                "error": "Base64 tidak valid"
+            })
+
+        if len(file_data) > MAX_FILE_SIZE:
+            return response(413, {
+                "error": "Ukuran file melebihi 1 MiB"
+            })
+
+        if len(file_data) != file_size:
+            return response(400, {
+                "error": "Ukuran file tidak sesuai"
+            })
+
+        try:
+            file_data.decode("utf-8")
+        except UnicodeDecodeError:
+            return response(400, {
+                "error": "File harus menggunakan UTF-8"
+            })
+
+        safe_name = re.sub(
+            r"[^a-zA-Z0-9._-]",
+            "_",
+            file_name
+        )
+
+        if not safe_name or safe_name.startswith("."):
+            safe_name = "document.txt"
+
+        item.update({
+            "prompt": str(body.get("prompt", "")),
+            "file_name": file_name,
+            "mime_type": mime_type,
+            "file_size": len(file_data),
+            "s3_key": f"uploads/{note_id}/{safe_name}"
+        })
+
+    # 3. Membaca konfigurasi dari SSM Parameter Store
+    try:
+        table_name = get_ssm_param("/lksclp/database")
+        sns_topic_arn = get_ssm_param("/lksclp/sns_topic_arn")
+        ai_endpoint = get_ssm_param("/lksclp/ai_endpoint")
+        ai_api_key = get_ssm_param("/lksclp/ai_api_key", decrypt=True)
+        bucket_name = get_ssm_param("/lksclp/storage_bucket")
+
+    except Exception as e:
+        print("SSM configuration error:", type(e).__name__, str(e))
+        return response(500, {
+            "error": "Gagal membaca konfigurasi"
+        })
+
+    # 4. Memanggil Generative AI
+    try:
+        ai_summary = call_genai_api(
+            ai_endpoint,
+            ai_api_key,
+            content
+        )
+        item["ai_summary"] = ai_summary
+
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        print("GenAI HTTP error:", e.code, err_body)
+        return response(502, {
+            "error": "Layanan Generative AI gagal memproses data",
+            "status": e.code,
+            "detail": err_body
+        })
+
+    except Exception as e:
+        print("GenAI error:", type(e).__name__, str(e))
+        return response(502, {
+            "error": "Layanan Generative AI gagal memproses data",
+            "detail": str(e)
+        })
+
+    # 5. Menyimpan dokumen asli ke Amazon S3
+    if item_type == "document":
+        try:
+            s3.put_object(
+                Bucket=bucket_name,
+                Key=item["s3_key"],
+                Body=file_data,
+                ContentType="text/plain"
+            )
+        except Exception as e:
+            print("S3 error:", type(e).__name__, str(e))
+            return response(500, {
+                "error": "Gagal menyimpan dokumen ke S3"
+            })
+
+    # 6. Menyimpan catatan dan metadata ke DynamoDB
+    try:
+        table = dynamodb.Table(table_name)
+        table.put_item(Item=item)
+    except Exception as e:
+        print("DynamoDB error:", type(e).__name__, str(e))
+        return response(500, {
+            "error": "Gagal menyimpan data ke DynamoDB"
+        })
+
+    # 7. Mengirim notifikasi melalui SNS
+    try:
+        message = (
+            f"Data baru berhasil disimpan!\n\n"
+            f"ID: {note_id}\n"
+            f"Tipe: {item_type}\n"
+            f"Waktu: {timestamp}\n"
+        )
+
+        if item_type == "document":
+            message += (
+                f"File: {item['file_name']}\n"
+                f"S3 Key: {item['s3_key']}\n"
+            )
+
+        sns.publish(
+            TopicArn=sns_topic_arn,
+            Subject=f"[Smart Note] Data Baru #{note_id[:8]}",
+            Message=message
+        )
+
+    except Exception as e:
+        print("SNS error:", type(e).__name__, str(e))
+        return response(500, {
+            "error": "Data tersimpan, tetapi notifikasi gagal",
+            "note_id": note_id
+        })
+
+    # 8. Mengembalikan hasil kepada website
+    return response(200, item)
