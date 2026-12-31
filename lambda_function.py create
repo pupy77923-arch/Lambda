@@ -59,7 +59,7 @@ def call_genai_api(endpoint, api_key, content):
             }
         ],
         "temperature": 0.5,
-        "max_tokens": 256
+        "max_tokens": 1024
     }
 
     req = urllib.request.Request(
